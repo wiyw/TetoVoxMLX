@@ -10,6 +10,8 @@ dependencies = [
     "faiss-cpu>=1.8",
     "sounddevice>=0.5",
     "soxr>=0.5",
+    "rich>=15.0.0",
+    "mlx-whisper>=0.4.3",
 ]
 
 [tool.uv]

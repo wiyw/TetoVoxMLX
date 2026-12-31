@@ -19,6 +19,7 @@ Multi-Output Device (BlackHole 2ch + your speakers/headphones) in
 from __future__ import annotations
 
 import argparse
+import logging
 import queue
 import signal
 import sys
@@ -29,12 +30,21 @@ from pathlib import Path
 import numpy as np
 import sounddevice as sd
 import soxr
+from rich.console import Console
+from rich.live import Live
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from tetovox.logs import get_logger  # noqa: E402
 from tetovox.pipeline import SAMPLE_RATE, PipelineConfig, VoiceConverter  # noqa: E402
 from tetovox.realtime import StreamConfig, StreamConverter  # noqa: E402
+from tetovox.tui import (  # noqa: E402
+    DashboardInfo,
+    Monitor,
+    MonitorLogHandler,
+    Transcriber,
+    build_dashboard,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -108,6 +118,10 @@ class AudioFifo:
             self._started = True
             self._buf = np.concatenate([self._buf, chunk])
 
+    def buffered(self) -> int:
+        with self._lock:
+            return int(self._buf.size)
+
     def read(self, frames: int) -> np.ndarray:
         with self._lock:
             if self._buf.size >= frames:
@@ -133,6 +147,8 @@ class LiveProcessor(threading.Thread):
         input_gain: float,
         output_gain: float,
         log,
+        monitor: Monitor | None = None,
+        transcriber: Transcriber | None = None,
     ):
         super().__init__(name="tetovox-live", daemon=True)
         self.converter = converter
@@ -140,6 +156,9 @@ class LiveProcessor(threading.Thread):
         self.input_gain = float(input_gain)
         self.output_gain = float(output_gain)
         self.log = log
+        self.monitor = monitor
+        self.transcriber = transcriber
+        self.out_rate = out_rate
         self.step_seconds = converter.step_in / SAMPLE_RATE
         self.in_rs = soxr.ResampleStream(in_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ")
         self.out_rs = soxr.ResampleStream(
@@ -154,6 +173,11 @@ class LiveProcessor(threading.Thread):
         self._in_peak = 0.0
         self._out_peak = 0.0
         self._last_report = time.monotonic()
+        self._started_at = time.monotonic()
+        self._cum_windows = 0
+        self._cum_conv = 0.0
+        self._cum_max = 0.0
+        self._cum_busy = 0.0
 
     def submit(self, mono: np.ndarray) -> None:
         try:
@@ -165,6 +189,7 @@ class LiveProcessor(threading.Thread):
         self._stop.set()
 
     def run(self) -> None:
+        self._started_at = time.monotonic()
         try:
             while not self._stop.is_set():
                 try:
@@ -178,16 +203,24 @@ class LiveProcessor(threading.Thread):
     def _process(self, chunk: np.ndarray) -> None:
         started = time.perf_counter()
         try:
-            x = np.asarray(chunk, dtype=np.float32).reshape(-1) * self.input_gain
+            raw = np.asarray(chunk, dtype=np.float32).reshape(-1)
+            if self.monitor is not None:
+                self.monitor.push_input(raw)
+            x = raw * self.input_gain
             self._in_peak = max(self._in_peak, float(np.max(np.abs(x))) if x.size else 0.0)
             x16 = self.in_rs.resample_chunk(x[:, None], last=False)[:, 0]
+            if self.transcriber is not None:
+                self.transcriber.feed(x16)
             push_start = time.perf_counter()
             blocks = self.converter.push(x16)
             push_time = time.perf_counter() - push_start
             if blocks:
-                self._windows += 1
+                self._windows += len(blocks)
                 self._busy += push_time
                 self._window_max = max(self._window_max, push_time)
+                self._cum_windows += len(blocks)
+                self._cum_conv += push_time
+                self._cum_max = max(self._cum_max, push_time)
             for block in blocks:
                 y = self.out_rs.resample_chunk(
                     np.ascontiguousarray(block[:, None], dtype=np.float32), last=False
@@ -196,8 +229,27 @@ class LiveProcessor(threading.Thread):
                 self._out_peak = max(
                     self._out_peak, float(np.max(np.abs(y))) if y.size else 0.0
                 )
-                self.fifo.write(np.clip(y, -1.0, 1.0))
-            self._total_busy += time.perf_counter() - started
+                clipped = np.clip(y, -1.0, 1.0)
+                if self.monitor is not None:
+                    self.monitor.push_output(clipped)
+                self.fifo.write(clipped)
+            elapsed = time.perf_counter() - started
+            self._total_busy += elapsed
+            self._cum_busy += elapsed
+            if self.monitor is not None:
+                now = time.monotonic()
+                wall = max(now - self._started_at, 1e-3)
+                avg_ms = (
+                    1000.0 * self._cum_conv / self._cum_windows if self._cum_windows else 0.0
+                )
+                self.monitor.set_stats(
+                    load=min(1.0, self._cum_busy / wall),
+                    avg_ms=avg_ms,
+                    max_ms=1000.0 * self._cum_max,
+                    step_ms=1000.0 * self.step_seconds,
+                    underruns=self.fifo.underruns,
+                    buffered_ms=1000.0 * self.fifo.buffered() / self.out_rate,
+                )
             self._report()
         except Exception:
             self.log.exception("conversion failed; dropping input block")
@@ -213,6 +265,8 @@ class LiveProcessor(threading.Thread):
             self.log.exception("flush failed")
 
     def _report(self) -> None:
+        if self.monitor is not None:
+            return
         now = time.monotonic()
         if now - self._last_report < 2.0 or not self._windows:
             return
@@ -276,6 +330,29 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument(
         "--output-gain", type=float, default=0.0, help="output gain in dB (default 0)"
     )
+    parser.add_argument(
+        "--tui",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="show the live transcript and level dashboard (default: on in a terminal)",
+    )
+    parser.add_argument(
+        "--no-transcribe",
+        action="store_true",
+        help="do not run the local Whisper model for live captions",
+    )
+    parser.add_argument(
+        "--whisper-model",
+        default="mlx-community/whisper-base-mlx",
+        help="MLX Whisper model for live captions (default: mlx-community/whisper-base-mlx)",
+    )
+    parser.add_argument("--language", help="Whisper language code (default: auto-detect)")
+    parser.add_argument(
+        "--prebuffer",
+        type=float,
+        default=0.35,
+        help="seconds of converted audio buffered before playback starts (default 0.35)",
+    )
     return parser.parse_args(argv)
 
 
@@ -285,6 +362,8 @@ def main(argv=None) -> int:
     if args.list_devices:
         print_devices()
         return 0
+
+    use_tui = args.tui if args.tui is not None else sys.stdout.isatty()
 
     devices = sd.query_devices()
     try:
@@ -352,6 +431,40 @@ def main(argv=None) -> int:
     log.info("warming up the model...")
     converter.warmup()
 
+    monitor: Monitor | None = Monitor() if use_tui else None
+    transcriber: Transcriber | None = None
+    transcribe_label = "off"
+    note = ""
+    if monitor is not None and not args.no_transcribe:
+        transcriber = Transcriber(monitor, args.whisper_model, args.language, log)
+        log.info("loading caption model %s...", args.whisper_model)
+        if transcriber.prepare():
+            name = args.whisper_model.rsplit("/", 1)[-1].removesuffix("-mlx")
+            transcribe_label = name + (f" · {args.language}" if args.language else "")
+        else:
+            note = f"Captions unavailable: {transcriber.error}"
+            log.warning("live captions disabled: %s", transcriber.error)
+            transcriber = None
+            transcribe_label = "unavailable"
+        if monitor is not None and note:
+            monitor.set_note(note)
+
+    info = DashboardInfo(
+        input_name=in_info["name"],
+        output_name=out_info["name"],
+        input_rate=in_rate,
+        output_rate=out_rate,
+        pitch=args.pitch,
+        index_rate=args.index_rate,
+        has_index=index is not None,
+        dtype=args.dtype,
+        step_ms=args.step * 1000,
+        context_ms=args.context * 1000,
+        fade_ms=args.fade * 1000,
+        routing_blackhole="blackhole" in out_info["name"].lower(),
+        transcribe_label=transcribe_label,
+    )
+
     fifo = AudioFifo()
     processor = LiveProcessor(
         converter,
@@ -361,6 +474,8 @@ def main(argv=None) -> int:
         10.0 ** (args.input_gain / 20.0),
         10.0 ** (args.output_gain / 20.0),
         log,
+        monitor=monitor,
+        transcriber=transcriber,
     )
 
     def input_callback(indata, _frames, _time_info, status):
@@ -377,9 +492,7 @@ def main(argv=None) -> int:
         else:
             outdata[:] = mono[:, None]
 
-    log.info(
-        "input:  %s (%d Hz, mono)", in_info["name"], in_rate
-    )
+    log.info("input:  %s (%d Hz, mono)", in_info["name"], in_rate)
     log.info(
         "output: %s (%d Hz, %s)",
         out_info["name"],
@@ -400,10 +513,38 @@ def main(argv=None) -> int:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
 
+    root_logger = logging.getLogger("tetovox")
+    saved_handlers = list(root_logger.handlers)
+    if monitor is not None:
+        for handler in saved_handlers:
+            root_logger.removeHandler(handler)
+        root_logger.addHandler(MonitorLogHandler(monitor))
+
     in_stream = None
     out_stream = None
+    output_started = False
+    failure: str | None = None
+    started_at = time.monotonic()
+    prebuffer_frames = max(0, int(round(args.prebuffer * out_rate)))
+
+    def start_output() -> None:
+        nonlocal output_started
+        if output_started:
+            return
+        if out_stream is not None:
+            out_stream.start()
+        output_started = True
+        if monitor is not None:
+            monitor.mark_started()
+        log.info(
+            'live! pick "%s" as the microphone in your app; Ctrl+C to stop',
+            out_info["name"],
+        )
+
     try:
         processor.start()
+        if transcriber is not None:
+            transcriber.start()
         out_stream = sd.OutputStream(
             device=out_dev,
             channels=out_channels,
@@ -418,31 +559,68 @@ def main(argv=None) -> int:
             dtype="float32",
             callback=input_callback,
         )
-        out_stream.start()
         in_stream.start()
-        log.info(
-            'live! pick "%s" as the microphone in your app; Ctrl+C to stop',
-            out_info["name"],
-        )
-        while not stop.wait(0.25):
-            pass
+        if monitor is not None:
+            monitor.set_status("buffering")
+            console = Console()
+            with Live(
+                console=console,
+                screen=True,
+                auto_refresh=False,
+                redirect_stdout=True,
+                redirect_stderr=True,
+            ) as live:
+                while not stop.is_set():
+                    if not output_started:
+                        buffered = fifo.buffered()
+                        if buffered >= prebuffer_frames or time.monotonic() - started_at > 10.0:
+                            start_output()
+                    snap = monitor.snapshot()
+                    size = console.size
+                    live.update(
+                        build_dashboard(snap, info, size.width, size.height), refresh=True
+                    )
+                    stop.wait(1.0 / 15.0)
+        else:
+            deadline = time.monotonic() + 10.0
+            while not stop.is_set() and not output_started:
+                if fifo.buffered() >= prebuffer_frames or time.monotonic() > deadline:
+                    start_output()
+                else:
+                    stop.wait(0.01)
+            while not stop.wait(0.25):
+                pass
     except KeyboardInterrupt:
         pass
     except Exception as exc:
-        log.error("audio stream failed: %s", exc)
-        return 1
+        failure = str(exc)
     finally:
+        stop.set()
+        if in_stream is not None:
+            try:
+                in_stream.stop()
+                in_stream.close()
+            except Exception:
+                pass
         processor.stop()
-        for stream in (in_stream, out_stream):
-            if stream is not None:
-                try:
-                    stream.stop()
-                    stream.close()
-                except Exception:
-                    pass
+        if out_stream is not None:
+            try:
+                out_stream.stop()
+                out_stream.close()
+            except Exception:
+                pass
         processor.join(timeout=5)
+        if transcriber is not None:
+            transcriber.stop()
+        if monitor is not None:
+            for handler in list(root_logger.handlers):
+                root_logger.removeHandler(handler)
+            for handler in saved_handlers:
+                root_logger.addHandler(handler)
+        if failure is not None:
+            log.error("audio stream failed: %s", failure)
         log.info("stopped")
-    return 0
+    return 1 if failure is not None else 0
 
 
 if __name__ == "__main__":
