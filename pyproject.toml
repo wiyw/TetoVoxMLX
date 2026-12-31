@@ -1,0 +1,16 @@
+[project]
+name = "tetovox-mlx"
+version = "0.1.0"
+description = "Real-time RVC v2 voice conversion on Apple Silicon with MLX"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx>=0.20",
+    "numpy>=1.26",
+    "safetensors>=0.4",
+    "faiss-cpu>=1.8",
+    "sounddevice>=0.5",
+    "soxr>=0.5",
+]
+
+[tool.uv]
+package = false

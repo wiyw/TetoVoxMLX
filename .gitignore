@@ -1,0 +1,20 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Models and generated audio (large binaries)
+models/
+*.safetensors
+*.pth
+*.pt
+*.index
+*.bin
+*.wav
+*.mp3
+*.flac
+
+# macOS
+.DS_Store
