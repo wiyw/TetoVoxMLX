@@ -204,7 +204,7 @@ def convert_rmvpe(src: str | Path, dst: str | Path) -> dict:
 
 
 def convert_all(models_dir: str | Path = "models") -> dict:
-    """Convert the standard model layout used by setup.sh."""
+    """Convert the standard model layout used by download_models.py."""
     models = Path(models_dir)
     results = {}
     rvc_src = sorted((models / "teto").glob("*.pth"))
